@@ -1,0 +1,284 @@
+Execution flow
+Order: RPSNodeServiceImpl.importRpsNodes → ImportRpsNodesJob.importRpsNode → ImportRpsNodesJob.importSingle → (if needed) ImportNodesJob.getRemoteNodeInfo → NodeServiceImpl.tryConnectD2D → EdgeD2DRegServiceImpl.tryConnectD2D → back to importSingle → RPSNodeServiceImpl.registerRpsNode → back to importSingle → isNeedRemoteDeploy → ConsoleConfiguration.getRequiredMinAgentVersion → StringUtil.compareVersionString → back to importSingle → redeploy or skip
+
+Step 1 – Entry: the console imports the RPS node
+File: ARCserve/Central/Server/EdgeAppBaseServiceImpl/src/com/ca/arcserve/edge/app/rps/webservice/node/RPSNodeServiceImpl.java
+Method: RPSNodeServiceImpl.importRpsNodes(NodeRegistrationInfo[], ImportNodeType), lines 1085–1177. It implements IRPSNodeService.importRpsNodes (EdgeAppBaseContract/.../rps/webservice/rps/IRPSNodeService.java, line 80).
+
+
+
+
+1155  ImportRpsNodesJob job = new ImportRpsNodesJob();
+1156  String jobID = java.util.UUID.randomUUID().toString();
+1157  job.setId(jobID);
+1158  job.importRpsNode(nodes, this);
+The method first saves the node and connection rows in the DB (1087–1153). Then it creates the job and calls it directly. The Quartz scheduling code at 1159–1175 is commented out.
+
+Step 2 – Loop over the nodes
+File: .../rps/webservice/node/ImportRpsNodesJob.java
+Method: ImportRpsNodesJob.importRpsNode, lines 77–92
+
+
+
+
+86  for (NodeRegistrationInfo node : nodes) {
+87      importSingle(node);
+88  }
+Step 3 – Get the node's version info (RemoteNodeInfo)
+Method: ImportRpsNodesJob.importSingle, lines 95–199
+
+
+
+
+97   RemoteNodeInfo nodeInfo = node.getNodeInfo();
+98   if(nodeInfo == null){
+99       nodeInfo = getRemoteNodeInfo(node);
+100  }
+...
+108  node.setNodeInfo(nodeInfo);
+The version fields used later come from this RemoteNodeInfo. Either the caller already attached it to the node, or the job fetches it here (Steps 4–6).
+
+Step 4 – Fallback lookup: remote registry scan, then web service
+File: ARCserve/Central/Server/EdgeAppBaseServiceImpl/src/com/ca/arcserve/edge/app/base/webservice/node/ImportNodesJob.java
+Method: ImportNodesJob.getRemoteNodeInfo, lines 240–275
+
+
+
+
+245  return remoteNativeFacade.scanRemoteNode(edgeUsername, edgeDomain, edgePassword,
+246          node.getNodeName(), node.getUsername(), node.getPassword());
+...
+262  return nodeService.tryConnectD2D(context);          // default protocol
+...
+266  context.setProtocol(node.getD2dProtocol() == Protocol.Https ? "http" : "https");
+270  return nodeService.tryConnectD2D(context);          // other protocol
+It tries the native remote-registry scan first. If that fails, it connects to the node's web service, first with the default protocol and then with the other one.
+
+Step 5 – Map the connection result into RemoteNodeInfo
+File: .../base/webservice/node/NodeServiceImpl.java
+Method: NodeServiceImpl.tryConnectD2D(ConnectionContext), lines 5331–5359
+
+
+
+
+5337  EdgeConnectInfo d2dConnectInfo = regService.tryConnectD2D(context);
+5339  RemoteNodeInfo nodeInfoForD2D = new RemoteNodeInfo();
+5340  nodeInfoForD2D.setD2DBuildNumber(d2dConnectInfo.getBuildnumber());
+5341  nodeInfoForD2D.setD2DMajorVersion(d2dConnectInfo.getMajorversion());
+5342  nodeInfoForD2D.setD2DMinorVersion(d2dConnectInfo.getMinorversion());
+5343  nodeInfoForD2D.setUpdateVersionNumber(d2dConnectInfo.getUpdateversionnumber());
+...
+5353  nodeInfoForD2D.setRPSInstalled( d2dConnectInfo.isRpsInstalledByReg() );
+Step 6 – Where the RPS version actually comes from: the remote node's getVersionInfo()
+File: .../base/webservice/d2dreg/EdgeD2DRegServiceImpl.java
+Method: EdgeD2DRegServiceImpl.tryConnectD2D, lines 67–106
+
+
+
+
+71  try (D2DConnection connection = connectionFactory.createD2DConnection(new DefaultConnectionContextProvider(d2dConnectionContext))) {
+73      d2dVersion = connection.getService().getVersionInfo();
+...
+84  d2DconnectInfo.setBuildnumber(d2dVersion.getBuildNumber());
+85  d2DconnectInfo.setMajorversion(d2dVersion.getMajorVersion());
+86  d2DconnectInfo.setMinorversion(d2dVersion.getMinorVersion());
+87  d2DconnectInfo.setUpdateversionnumber(d2dVersion.getUpdateNumber());
+...
+95  d2DconnectInfo.setRpsInstalledByReg(d2dVersion.isRPSInstalled());
+The console opens a connection to the remote node and calls getVersionInfo(). The major, minor, build and update numbers in the response are copied into EdgeConnectInfo, then into RemoteNodeInfo (Step 5), and back to importSingle.
+
+The same data is used when the RPS is first added. NodeServiceImpl.queryRemoteNodeInfo (starts at line 2437) gets node info the same way. It uses tryConnectD2D(...) (2447), the registry scan through DiscoveryService.getInstance().scanRemoteNode(...) (2538), or the fallback tryConnectD2DUseDefaultConfig, which tries http:8014, then https:8014, then the given port (2555–2571).
+
+Step 7 – Register the RPS (version fields are not refreshed here)
+Back in importSingle:
+
+
+
+
+123  RegistrationNodeResult rnr = rpsNodeService.registerRpsNode(false, node);
+...
+149  nodeId = rnr.getHostID();
+RPSNodeServiceImpl.registerRpsNode(boolean, NodeRegistrationInfo, boolean), lines 265–427:
+
+
+
+
+319  if(failedReadRemoteRegistry)
+...                 // 328-332 copy Major/Minor/Build/Update versions from tryConnectRps
+339  }else{
+340      if(nodeInfo.isRPSInstalled()){
+341          RemoteNodeInfo rpsRemoteNodeInfo = tryConnectRps(context);
+342          nodeInfo.setCloudType(rpsRemoteNodeInfo.getCloudType());
+...                 // 343-345: only cloud fields (private IP, region, network)
+The job passes false, so this branch updates only the cloud fields. The version fields stay as Steps 3–6 set them. They're stored in the DB at 391–395 (as_edge_rps_connection_info_update(... getD2DMajorVersion(), getD2DMinorVersion(), getD2DBuildNumber(), getUpdateVersionNumber() ...)). The method returns the host ID (424).
+
+Step 8 – Redeployment check starts
+importSingle:
+
+
+
+
+165  if( node instanceof NodeRegistrationInfoForRPS && nodeId >0 ){
+166      if(isNeedRemoteDeploy( node )){ //deploy!
+Step 9 – Build the current RPS version string
+Method: ImportRpsNodesJob.isNeedRemoteDeploy, lines 201–214, plus getVersionString, lines 215–217
+
+
+
+
+202  RemoteNodeInfo info = node.getNodeInfo();
+203  if( info!=null &&  info.isD2DInstalled() && info.isRPSInstalled() ) {
+204      String installedVersion = getVersionString( info.getD2DMajorVersion() )+"."+ getVersionString( info.getD2DMinorVersion() ) +"." +
+205              getVersionString( info.getD2DBuildNumber())+"." +getVersionString( info.getUpdateVersionNumber() );
+...
+215  private String getVersionString( String v ){
+216      return v!= null && !v.equals("")  ? v : "0" ;
+217  }
+This builds Major.Minor.Build.Update, and any missing part becomes "0".
+
+If info is null, or the node doesn't report both agent and RPS as installed, the method skips the comparison and returns true (line 213).
+
+The getters come from EdgeAppBaseContract/.../contract/node/RemoteNodeInfo.java: getD2DMajorVersion (100), getD2DMinorVersion (106), getUpdateVersionNumber (112), getD2DBuildNumber (118), isD2DInstalled (82), isRPSInstalled (172).
+
+Step 10 – Get the minimum version the console requires
+isNeedRemoteDeploy:
+
+
+
+
+206  String requiredVersion = ConsoleConfiguration.getInstance().getRequiredMinAgentVersion();
+207  logger.info("node rps version: " + installedVersion +  " allowed min version:" + requiredVersion);
+File: ARCserve/Central/Server/EdgeCommon/src/com/arcserve/edge/configuration/ConsoleConfiguration.java
+
+
+
+
+14  @XmlRootElement(name = "ConsoleConfiguration")
+15  @XmlAccessorType(XmlAccessType.FIELD)
+...
+24  static{
+26      log.info( "Load ConsoleConfiguration.xml..." );
+28      instance = unmarshal( null );
+...
+46  public static ConsoleConfiguration getInstance() { return instance; }
+...
+67  private String requiredMinAgentVersion="6.0.0.0";
+...
+278 public String getRequiredMinAgentVersion() { return requiredMinAgentVersion; }
+...
+383     String UDPInstallationPath = WindowsRegistryUtils.getConsoleInstallationPath();
+384     configFolder = combinePath( UDPInstallationPath, "Configuration" );
+387 return combinePath( configFolder, "ConsoleConfiguration.xml" );
+...
+401     return JAXB.unmarshal(getConfigurationPath( configFolder ), ConsoleConfiguration.class);
+...
+406 return new ConsoleConfiguration();
+A static singleton loads <console install path>\Configuration\ConsoleConfiguration.xml with JAXB, mapping XML elements to fields (FIELD access).
+
+If loading fails, or the element is missing, the field default "6.0.0.0" is used.
+
+The repository copy ARCserve/Central/Server/EdgeCommon/ConsoleConfiguration.xml has:
+
+
+
+
+15  <!--MajorVersion.MinorVersion.BuildNumber.UpdateNumber
+16      Used to specify the minimum version node of backward compatibility allowed by current console-->
+17  <requiredMinAgentVersion>6.0.3792.0</requiredMinAgentVersion>
+Step 11 – Compare the versions (the fixed line)
+isNeedRemoteDeploy:
+
+
+
+
+209  if( StringUtil.compareVersionString(installedVersion, requiredVersion) >=0 ) {  //installed version is same or newer than patch version
+210      return false;
+211  }
+...
+213  return true;
+File: ARCserve/Central/Server/EdgeAppBaseContract/src/com/ca/arcserve/edge/app/base/webservice/contract/common/StringUtil.java
+Method: StringUtil.compareVersionString, lines 60–79
+
+
+
+
+60  public static int compareVersionString(String left, String right) {
+61      if(isEmptyOrNull(left)){ return 1; }
+64      if(isEmptyOrNull(right)){ return -1; }
+67      String[] leftArray = left.split("\\.");
+68      String[] rightArray = right.split("\\.");
+69      int compare = Double.valueOf(leftArray[0] + "." + leftArray[1]).compareTo(Double.valueOf(rightArray[0] + "." + rightArray[1]));
+71      if( compare == 0){
+72          if(leftArray.length == 3 && rightArray.length == 3) { //Case: majorversion.minorversion.update
+73              compare = Integer.valueOf(leftArray[2]).compareTo(Integer.valueOf(rightArray[2]));
+74          } else if(leftArray.length == 4 && rightArray.length == 4) { //Case: majorversion.minorversion.build.update
+75              compare = Integer.valueOf(leftArray[3]).compareTo(Integer.valueOf(rightArray[3]));
+76          }
+77      }
+78      return compare;
+79  }
+Why the old line failed. String.compareTo compares character by character. With an installed version of "11.0.…" and a minimum of "6.0.3792.0", it compares '1' with '6'. That makes the installed version look smaller, so the method returned true (redeploy) for every 10.x/11.x RPS. The new method compares Double("11.0") with Double("6.0"), gets 1, and returns false.
+
+Step 12 – Act on the result
+Back in importSingle:
+
+
+
+
+166  if(isNeedRemoteDeploy( node )){ //deploy!
+167      logger.info("start deploy rps node: name= "+  node.getNodeName() +" id: " + nodeId);
+168      DeployTargetDetail detail = ((NodeRegistrationInfoForRPS)node).getTargetDetail().clone();
+...
+178          this.deployService.submitRemoteDeploy(Arrays.asList(detail));
+...
+183  }else{ // no need deploy
+185      List<DataStoreSettingInfo> settingInfos = DataStoreManager.getInstance().getDataStoreByNodeId(nodeId);
+186      for (DataStoreSettingInfo settingInfo : settingInfos) {
+187          if (settingInfo.getFlags() == DataStoreSettingInfo.PHASE_DATASTORE_WAITING_CREATE) {
+189              DataStoreManager.getDataStoreManager().save(settingInfo);
+true: the console submits a remote deployment through ProductDeployServiceImpl. On EC2 this fails, which caused the false error.
+
+false: no deployment. The console creates any data stores that are waiting to be created. importSingle then returns nodeId (197).
+
+Task 3 – Interview-style answers
+Q1. How is the current AWS RPS version obtained?
+
+"When an RPS is added, ImportRpsNodesJob.importSingle() needs the node's RemoteNodeInfo. If the caller didn't attach it, ImportNodesJob.getRemoteNodeInfo() first tries a native remote-registry scan. If that fails, it falls back to NodeServiceImpl.tryConnectD2D(). That calls EdgeD2DRegServiceImpl.tryConnectD2D(), which connects to the remote node and calls getVersionInfo(). The major, minor, build and update numbers in the response are copied into EdgeConnectInfo and then into RemoteNodeInfo. In isNeedRemoteDeploy() I join them as Major.Minor.Build.Update, using "0" for any missing part. registerRpsNode(false, …) doesn't overwrite these fields. In that path it only refreshes cloud details such as type, IP and region."
+
+Q2. How is the minimum expected RPS version determined?
+
+"It isn't hard-coded at the call site. ConsoleConfiguration is a JAXB-mapped singleton. Its static block loads ConsoleConfiguration.xml from the console's install Configuration folder. getRequiredMinAgentVersion() returns the <requiredMinAgentVersion> value, which is 6.0.3792.0 in the repo copy. If the file can't be loaded, or the element is missing, it uses the field default 6.0.0.0. So the minimum is configurable per installation."
+
+Follow-up: what was the bug and why does the fix work?
+
+"Version strings were compared with String.compareTo, which compares character by character, so '1' in 11.0… sorts before '6' in 6.0…. Every modern RPS looked older than the minimum, so the method returned true and the console started a remote deployment. On EC2 that fails because Admin$ isn't available, which produced the false error. StringUtil.compareVersionString() compares major.minor as a number, so 11.0 > 6.0, the result is ≥ 0, and the method returns false. The deployment is skipped and only pending data stores are created."
+
+Points worth mentioning
+
+The check isn't AWS-specific. It runs for every RPS import. It showed up on AWS because there the unnecessary deployment visibly fails. Per Vyshnavi's Jira comment, on a local RPS the setup program detects the existing install and stops.
+
+For two 4-part versions with the same major.minor, compareVersionString compares only the 4th part (update) and ignores build (lines 74–75).
+
+If the version parts can't be read, the installed version becomes 0.0.0.0 and the method still returns true. It also returns true without comparing when isRPSInstalled() or isD2DInstalled() is false.
+
+What I couldn't verify
+The UI caller of IRPSNodeService.importRpsNodes, and where it fills node.getNodeInfo() before the import. Code search returned "not found" for this workspace, so I couldn't search for callers. NodeServiceImpl.queryRemoteNodeInfo is the likely source, but I didn't confirm that the UI calls it.
+
+The native scanRemoteNode implementation (IRemoteNativeFacade and its JNI code).
+
+The RPS-side code that builds the getVersionInfo() response.
+
+Whether the repo's EdgeCommon/ConsoleConfiguration.xml is the exact file installed. I didn't verify the packaging, so the installed value could differ from 6.0.3792.0.
+
+If you want, I can:
+
+Trace the UI caller that invokes importRpsNodes on UDP11.1
+
+Draft a test plan for the version-comparison fix
+
+
+
+
+
+Context:
+UDPSW-1

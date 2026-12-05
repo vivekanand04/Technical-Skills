@@ -1,0 +1,250 @@
+The Arcserve UDP console frontend is GWT: Java code compiled to JavaScript that runs in the browser. It talks to the Java backend through GWT RPC, which is an HTTP POST to a GWT servlet running in Tomcat. Behind that servlet, the default configuration makes a plain in-process Java call into the backend service layer (EdgeWebServiceImpl). There is a configurable alternative where that second hop is a SOAP call instead.
+
+I confirmed access to arcservedev/udp_master on branch UDP11.1 (head commit 0ae0d7a3) and read every file below from that branch. Nothing was modified. I traced one complete request: opening the edit screen for an existing data store, which loads its settings.
+
+1. Technologies and APIs
+Layer
+
+Technology
+
+Evidence
+
+Frontend framework
+
+GWT, with GXT 2 (com.extjs.gxt) and GXT 3 (com.sencha.gxt) widgets
+
+EdgeBaseUI.gwt.xml inherits com.google.gwt.user.User and both GXT modules. CentralManagementUI.gwt.xml declares rename-to='centralmanagementui'.
+
+Invocation API
+
+GWT RPC: a RemoteService interface, its …Async twin, GWT.create(...) and AsyncCallback<T>
+
+DestinationService, DestinationServiceAsync, BaseAsyncCallback
+
+Server request handling
+
+GWT RemoteServiceServlet (the jakarta variant), mapped in web.xml
+
+BaseServiceImpl extends RemoteServiceServlet; web.xml maps DestinationServiceImpl
+
+Transport protocol
+
+HTTP POST to /centralmanagementui/service/jobdestination
+
+The servlet mapping plus the module name. A UDP 10.2 runtime log in UDPSW-17671 shows RemoteServiceServlet.processPost → HttpServlet.service on Tomcat 9, on an HTTPS connector (https-jsse-nio-8029).
+
+Serialization format
+
+GWT RPC's own wire format. It is not JSON-REST and not SOAP XML.
+
+Shared models implement Serializable (for example DataStoreSettingInfo). The client handles SerializationException. The log shows RPC.invokeAndEncodeResponse. The wire format itself is defined by GWT, not by this repo.
+
+GWT servlet → backend service
+
+Default: direct in-process Java call. Optional: SOAP via JAX-WS.
+
+CMContextListener.configWebServiceFactory() creates new WebServiceImpl() (which extends EdgeWebServiceImpl) unless a remote web service is configured. If one is configured, it builds a SOAP proxy instead.
+
+Error transport
+
+Checked exceptions (ClientException subclasses) are serialized back and delivered to onFailure
+
+throws ClientException on the interface; the exception-conversion method proccessServiceException() in BaseServiceImpl
+
+There are two hops:
+
+Browser → console server: GWT RPC over HTTP POST.
+
+GWT servlet → backend service: a normal Java method call in the same JVM by default. SOAP is used only when a remote web service is configured.
+
+2. Files and code snippets
+① Frontend: sending the request
+ARCserve/Central/Server/EdgeAppBaseUI/src/com/ca/arcserve/edge/app/base/ui/client/components/datastore/DataStoreSettingPanel.java
+
+Line 130 (field): GWT generates a client-side proxy for the service interface.
+
+
+
+
+private static DestinationServiceAsync rpsDatastoreService =  GWT.create(DestinationService.class);
+Lines 343–353, onAttach(): when the panel is attached in edit mode, it calls loadData().
+
+Lines 893–895, loadData(): shows a busy indicator, then makes the async call. The arguments are an RpsNode and a data store ID, plus a callback.
+
+
+
+
+private void loadData() {
+    fireEvent(new BusyEvent(true, ...));
+    rpsDatastoreService.getDataStoreSetting(this.rpsNode, dataStoreId, new BaseAsyncCallback<DataStoreSettingInfo>() {
+The call returns immediately. The result arrives later in the callback.
+
+② Intermediate communication layers
+Sync interface: …/ui/client/components/destinations/DestinationService.java, lines 41–42 and 61. This defines the contract and the servlet URL relative to the GWT module.
+
+
+
+
+@RemoteServiceRelativePath("service/jobdestination")
+public interface DestinationService extends RemoteService {
+    DataStoreSettingInfo getDataStoreSetting(RpsNode node, String dsId) throws ClientException;
+Async interface: …/destinations/DestinationServiceAsync.java, lines 39 and 60. Same method, but it returns void and takes an AsyncCallback<T>.
+
+
+
+
+void getDataStoreSetting(RpsNode rpsnode, String dsId, AsyncCallback<DataStoreSettingInfo> callback);
+Servlet mapping: ARCserve/Central/Server/EdgeAppCMUI/war/WEB-INF/web.xml, lines 169–176. Tomcat routes the POST to the servlet class.
+
+
+
+
+<servlet-class>com.ca.arcserve.edge.app.base.ui.server.DestinationServiceImpl</servlet-class>
+...
+<url-pattern>/centralmanagementui/service/jobdestination</url-pattern>
+Choosing the backend implementation: ARCserve/Central/Server/EdgeAppCMUI/src/com/ca/arcserve/edge/app/cm/ui/server/servlet/CMContextListener.java, configWebServiceFactory(), lines 205–227.
+
+
+
+
+if(ConsoleConfiguration.getInstance().getRemoteWebservice()==null
+   || !Boolean.valueOf(...getUdpUseWebservice())){
+    logger.info("get service by new impl");
+    return new WebServiceClientProxy(port, protocol, new WebServiceImpl(), host);
+}else{
+    logger.info("get service by webservice");
+    Object proxy = WebServiceUtility.getEdgeServiceProxy("/management", ...);
+These pieces connect it:
+
+BaseContextListener (lines 23–26) registers EdgeWebServiceClientFactory.
+
+EdgeWebServiceClientFactory (lines 13–30) handles IEdgeService by calling BaseWebServiceFactory.getService(...), which uses the factory configured above.
+
+EdgeLoginServiceImpl (lines 100–122) builds a WebServiceClientCache at login and stores it in the HTTP session.
+
+WebServiceClientCache.getWebServiceClient() (lines 56–104) creates the client once and caches it per host and interface. If the service implements IDirectWebServiceImpl, it attaches the HTTP session to it.
+
+③ Backend: receiving the request
+ARCserve/Central/Server/EdgeAppBaseUI/src/com/ca/arcserve/edge/app/base/ui/server/BaseServiceImpl.java
+
+Line 26: public class BaseServiceImpl extends RemoteServiceServlet. GWT's servlet base class reads the POST body, deserializes the method name and arguments, and calls the matching Java method.
+
+Lines 60–62, getService(): gets the backend service from the session's client cache.
+
+
+
+
+protected IEdgeService getService() throws EdgeServiceFault {
+    return (IEdgeService) getServiceClient().getService();
+}
+④ Backend: producing and returning the response
+…/ui/server/DestinationServiceImpl.java, class DestinationServiceImpl extends BaseServiceImpl implements DestinationService, method getDataStoreSetting(), lines 371–386.
+
+
+
+
+public DataStoreSettingInfo getDataStoreSetting(RpsNode rpsNode, String dsId) throws ClientException{
+    try {
+        DataStoreSettingInfo settingInfo = getService().getDataStoreShareInfoByGuid(rpsNode, dsId);
+        if(settingInfo == null) { ...; return null; }
+        return settingInfo;
+    } catch (EdgeServiceFault e) {
+        throw proccessServiceException(e);
+    } catch(Exception e){
+        throw generateExceptionFromUI(EdgeServiceErrorCode.Common_Service_General);
+    }
+}
+This one method plays three roles: it receives the request, calls the backend, and returns the response. It just returns a Java object or throws an exception. RemoteServiceServlet turns that into the HTTP response.
+
+The backend call lands in ARCserve/Central/Server/EdgeAppBaseServiceImpl/src/com/ca/arcserve/edge/app/base/webservice/service/EdgeWebServiceImpl.java:
+
+Lines 531–532: the class is annotated @WebService (so it can be a SOAP endpoint) and also implements IDirectWebServiceImpl (so it can be called directly).
+
+Line 565: its datastore service field is a proxy created by EdgeWebServiceProxyFactory.createProxy4RPS(new RPSDataStoreServiceImpl(), ...), which forwards calls by reflection.
+
+Lines 6045–6046: getDataStoreShareInfoByGuid delegates to that datastore service.
+
+Error conversion: BaseServiceImpl.proccessServiceException(), lines 64–94. It maps the backend EdgeServiceFault, by fault type and code, to a client-serializable ClientException subclass: D2DBusinessLogicException, BusinessLogicException or ServiceConnectException.
+
+⑤ Frontend: handling the response
+The same anonymous callback in DataStoreSettingPanel.loadData(), lines 897–911:
+
+
+
+
+public void onSuccess(DataStoreSettingInfo result) {
+    super.onSuccess(result);
+    model = result;
+    fireEvent(new BusyEvent(false));
+    refreshData(result);
+}
+public void onFailure(Throwable caught) {
+    ...
+    fireEvent(new BusyEvent(false));
+    Gxt3Factory.showErrorMessageBox(title, message);
+}
+On success, it stores the model, hides the busy indicator, and fills the form through refreshData() (display name, max node count, encryption and so on).
+
+On failure, it hides the busy indicator and shows its own generic "failed to load data store" message.
+
+The shared base class …/ui/client/common/BaseAsyncCallback.java (lines 37–83) handles failures generically for other screens:
+
+HTTP 401 reloads the page back to login.
+
+ServiceConnectException with the "not logged in" code reloads the page.
+
+BusinessLogicException shows its display message.
+
+SerializationException shows a "Serialization error" box.
+
+DataStoreSettingPanel overrides onFailure and does not call super, so none of that generic handling (including the session reload) runs for this request.
+
+3. End-to-end flow (caller → callee)
+UI event: DataStoreSettingPanel.onAttach() → loadData().
+
+Async call: rpsDatastoreService.getDataStoreSetting(rpsNode, dataStoreId, callback) on the proxy generated by GWT.create.
+
+Serialization and transport: the generated proxy serializes the method name and arguments in GWT RPC format and sends an HTTP POST to /centralmanagementui/service/jobdestination.
+
+Routing: Tomcat uses web.xml to send the request to DestinationServiceImpl.
+
+Deserialization and dispatch: RemoteServiceServlet decodes the request and calls DestinationServiceImpl.getDataStoreSetting(rpsNode, dsId).
+
+Backend lookup: getService() → UIServerCommon → the WebServiceClientCache in the HTTP session → the IEdgeService instance chosen by CMContextListener.
+
+Backend call: EdgeWebServiceImpl.getDataStoreShareInfoByGuid(...) → the proxied RPSDataStoreServiceImpl. By default this is a direct Java call; it is SOAP only if a remote web service is configured.
+
+Response: DataStoreSettingInfo comes back up the stack. If it's null, the servlet returns null. A backend fault is converted to a ClientException.
+
+Response serialization: RemoteServiceServlet encodes the return value or exception into the HTTP response.
+
+Client callback: the GWT runtime decodes the response and calls onSuccess(result) or onFailure(caught).
+
+UI update: refreshData(result) fills the form, or an error box is shown.
+
+Two observations:
+
+If the backend returns null, onSuccess(null) runs and refreshData() reads setting.getDisplayName() without a null check.
+
+I stopped at RPSDataStoreServiceImpl; anything deeper is backend-internal and outside this question.
+
+4. Interview answer
+"How does the Java frontend communicate with the Java backend in Arcserve UDP?"
+
+"The console UI is written in Java with GWT and GXT, and GWT compiles it to JavaScript that runs in the browser. Each server feature has a GWT RPC service interface that extends RemoteService, with a matching Async interface. For example, DestinationService is annotated @RemoteServiceRelativePath("service/jobdestination"). A UI component gets a proxy with GWT.create and calls a method like getDataStoreSetting(rpsNode, dsId, callback). The call is asynchronous: the proxy serializes the arguments in GWT RPC's own format and sends an HTTP POST to the servlet URL.
+
+On the server, web.xml maps that URL to DestinationServiceImpl. It extends our BaseServiceImpl, which extends GWT's RemoteServiceServlet. The servlet decodes the request and calls the real Java method. That method gets the backend service from a per-session client cache and calls EdgeWebServiceImpl. By default that's a direct in-process Java call. It can also be a SOAP call if a remote web service is configured. The servlet just returns the Java object, and GWT encodes it into the HTTP response.
+
+Errors work the same way. Backend EdgeServiceFaults are converted into serializable ClientException subclasses that are declared on the interface, so they travel back over RPC. On the client, the callback's onSuccess updates the UI. onFailure shows an error. Our shared BaseAsyncCallback also handles things like session timeouts by reloading the page. In short: GWT for the UI, GWT RPC over HTTP POST for transport and serialization, a GWT servlet as the entry point, and a direct Java call to the backend by default."
+
+What's verified and what isn't
+
+Verified on UDP11.1: every file, class, method and line number above.
+
+Runtime-dependent: whether a given deployment uses the in-process path or SOAP depends on ConsoleConfiguration, which I can't see from source. The UDPSW-17671 stack trace (from UDP 10.2) shows the GWT servlet calling EdgeWebServiceImpl directly with no SOAP layer in between, which matches the default.
+
+Framework behavior: the GWT RPC wire format and the code GWT generates for the proxy are part of GWT itself, not this repository.
+
+Not traced: the repo also contains other mechanisms, such as a REST application class (ArcServeRestApplication) and a JAX-WS listener in web.xml. I didn't analyze those.
+
+If you want, I can:

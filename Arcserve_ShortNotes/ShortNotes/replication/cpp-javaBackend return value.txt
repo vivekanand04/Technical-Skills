@@ -1,0 +1,99 @@
+Interviewer: "Walk me through what happens when the data store behind a shared plan is offline."
+
+Short answer: there isn't one null value for "offline." Depending on where things break, the code gives back four different results, and only two of them are caught by the fix in MspPlanServiceImpl.java. I traced this in udp_master on the UDP11.1 branch, across the native datastore layer, the RPS-side Java service, the console-side datastore manager and MspPlanServiceImpl.java.
+
+Q1. What does the C++ backend return to Java when a data store is offline or inaccessible?
+
+It depends on how far the native call gets. There are three cases.
+
+The datastore engine itself isn't running or ready. The native layer checks this first. If it isn't ready, it returns null right away and fills in nothing.
+
+The engine is ready, but the status query for that data store fails. The native layer has already built a result object. When the status query returns an error code, it throws an exception back into Java instead. Java gets the exception, not the object.
+
+The engine is ready and the status query works, even though the data store is stopped or offline. The native layer returns a non-null result. It holds a settings object and a status object, and the status object carries the overall running state and error code.
+
+Two details matter:
+
+The native layer always builds the settings object once it gets that far, and it always fills in the data store's name and display name. A source comment says this is on purpose: even when the configuration can't be read (for example, it was deleted), the name and GUID should still reach the web service.
+
+A failed configuration read doesn't fail the call on its own. Only the result of the status query decides whether an exception is thrown. So a data store whose configuration couldn't be read can still come back non-null, with settings that hold only the name and empty or default values.
+
+Q2. If C++ returns a non-null value even when the data store is offline, how does Java know whether it's accessible?
+
+Java doesn't use "null vs. non-null" for this. It uses the status inside the result:
+
+On the RPS server, Java wraps the native result in a fresh container. If the native layer returned null, Java still returns a container, but an empty one, with no settings and no status.
+
+If the native result is non-null, Java copies the settings and status across. It then lays the RPS monitor's cached running state over the status (running, stopped, abnormal, and so on), along with health information and a readable error message for abnormal or stopped states.
+
+If the native layer threw an exception, the RPS Java layer turns it into a server fault. That goes back over SOAP to the console, and the console turns it into its own service fault.
+
+So the running state in the status is what tells you whether a data store is usable. The settings only tell you which data store it is and how it's configured.
+
+Q3. How does MspPlanServiceImpl.java decide whether the settings are null, and can settings be non-null while the data store is offline?
+
+The console asks the RPS server for that one data store's summary over SOAP and receives the container described above. MspPlanServiceImpl.java then:
+
+Wraps that call in an empty catch. If the RPS server can't be reached, the RPS node record is missing, or the RPS sends back a fault, the result simply stays null.
+
+Puts that result (null or not) on the data store info.
+
+Applies the PR #1113 guard: if the container is null, or the settings in it are null, it skips that plan and moves on.
+
+If the plan passes the guard, it reads the encryption password from the settings, decrypts it if needed, and adds the plan as a replication destination.
+
+Yes, the settings can be non-null while the data store is offline. If the engine can still report on a stopped data store, the result has settings and a status showing it isn't running. That passes the guard, because MspPlanServiceImpl.java only checks for null and never looks at the running state. The status is attached to the destination it sends back. I didn't trace how the calling console uses that attached status.
+
+Q4. Put it all together, interview-style.
+
+"When the remote console builds its list of shared replication destinations, it asks the RPS server for each plan's data store summary. On the RPS, Java calls the native datastore layer. If the engine isn't ready, the native layer returns null, and the RPS sends back an empty container with no settings and no status. If the status query fails, the native layer throws, and that comes back to the console as a fault, which MspPlanServiceImpl.java swallows, leaving the summary null. If the status query works, the native layer always returns a settings object with at least the data store's name, plus a status object with the real running state, even when the data store is stopped.
+
+So 'null summary', 'null settings' and 'offline data store' are three different things. A null summary means the call failed: the RPS couldn't be reached or returned a fault. Null settings means the RPS answered but the native engine wasn't ready to describe the data store. An offline data store can still come back with full settings, and only its status shows it's offline.
+
+The fix at lines 122–124 handles the first two cases. A plan whose data store can't be described is skipped, so it no longer causes a null pointer error that fails the whole request. That's why the other shared plans now load. It doesn't filter by running state, so a data store that's stopped but still reportable stays in the list, with its status attached for the caller."
+
+The four cases at a glance:
+
+What happened
+
+What the native layer does
+
+What reaches MspPlanServiceImpl.java
+
+Guard result
+
+RPS can't be reached, or the RPS node record is missing
+
+Never called
+
+Null summary
+
+Skipped
+
+Datastore engine not ready
+
+Returns null
+
+Container with no settings and no status
+
+Skipped
+
+Status query for the data store fails
+
+Throws an exception
+
+Fault, swallowed, so null summary
+
+Skipped
+
+Data store stopped or offline, but the engine can report on it
+
+Returns non-null settings and status
+
+Container with settings (at least the name) and the real running state
+
+Kept; status attached
+
+One limit: the code alone can't tell me which of the first three cases happened in the original UDPSW-17671 repro. The pre-fix crash only shows that either the summary or its settings was null.
+
+If you want, I can:

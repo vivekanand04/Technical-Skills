@@ -1,0 +1,321 @@
+Here is the full, step-by-step control flow — only Java (and the single C++ boundary description) — that produces dataStoreStatus and dataStoreStatus.getDataStoreSetting().
+
+What are dataStoreStatus and getDataStoreSetting()?
+dataStoreStatus is an instance of DataStoreStatusListElem.
+It is a Java model class (like a container/wrapper) that holds exactly two things:
+
+DataStoreSetting → an instance of DataStoreSettingInfo (the datastore's configuration — name, encryption password, encryption method, compression settings, GDD settings, etc.)
+
+DataStoreStatus → an instance of DataStoreStatus (the datastore's live running state — overall status, error codes, health status, etc.)
+
+getDataStoreSetting() is the getter on DataStoreStatusListElem that returns the DataStoreSetting field, which is of type DataStoreSettingInfo.
+
+The reason the null check matters:
+
+If dataStoreStatus == null → the whole RPS call failed or timed out.
+
+If dataStoreStatus.getDataStoreSetting() == null → the C++ backend returned an element but could NOT retrieve the datastore's config (e.g., the datastore was being deleted, its config file was missing, or the share was disabled). Without DataStoreSetting, the next line dataStoreStatus.getDataStoreSetting().getEncryptionPwd() would throw NPE.
+
+Class Definitions (before the flow)
+DataStoreStatusListElem
+File: 
+udp_master: ARCserve/D2D/Server/RPSServiceContract/src/com/ca/arcflash/rps/webservice/data/ds/DataStoreStatusListElem.javaARCserve/D2D/Server/RPSServiceContract/src/com/ca/arcflash/rps/webservice/data/ds/DataStoreStatusListElem.java
+
+
+
+
+public class DataStoreStatusListElem implements Serializable {
+    DataStoreSettingInfo DataStoreSetting;   // ← the config (name, encryption pwd, etc.)
+    DataStoreStatus DataStoreStatus;         // ← the live running state
+    public DataStoreSettingInfo getDataStoreSetting() {
+        return DataStoreSetting;             // ← this is what line 122 checks for null
+    }
+    public void setDataStoreSetting(DataStoreSettingInfo val) {
+        DataStoreSetting = val;
+    }
+    public DataStoreStatus getDataStoreStatus() {
+        return DataStoreStatus;
+    }
+    public void setDataStoreStatus(DataStoreStatus val) {
+        DataStoreStatus = val;
+    }
+}
+DataStoreSettingInfo (key fields)
+File: 
+udp_master: ARCserve/D2D/Server/RPSServiceContract/src/com/ca/arcflash/rps/webservice/data/ds/DataStoreSettingInfo.javaARCserve/D2D/Server/RPSServiceContract/src/com/ca/arcflash/rps/webservice/data/ds/DataStoreSettingInfo.java
+
+
+
+
+public class DataStoreSettingInfo implements Serializable {
+    String EncryptionPwd;          // ← what line 125 reads: getEncryptionPwd()
+    long EnableEncryption;
+    int  EncryptionMethod;
+    String datastore_name;         // ← the datastore UUID/GUID
+    int  node_id;                  // ← the RPS server node ID
+    DataStoreCommonInfo DSCommSetting;
+    DedupSettingInfo GDDSetting;
+    ...
+    public String getEncryptionPwd() {
+        return EncryptionPwd;
+    }
+    public String getDatastore_name() { return datastore_name; }
+    public int getNode_id() { return node_id; }
+}
+Step-by-Step Control Flow
+STEP 1 — MspPlanServiceImpl.getMspReplicationDestinations() calls getDataStoreService().getDataStoreSummary(...)
+File: 
+udp_master: ARCserve/Central/Server/EdgeAppBaseServiceImpl/src/com/ca/arcserve/edge/app/msp/webservice/service/MspPlanServiceImpl.javaARCserve/Central/Server/EdgeAppBaseServiceImpl/src/com/ca/arcserve/edge/app/msp/webservice/service/MspPlanServiceImpl.java
+
+
+
+
+// lines 61–67: lazy-init the service
+protected IRPSDataStoreService getDataStoreService() {
+    if (this.dataStoreService == null)
+        this.dataStoreService = new RPSDataStoreServiceImpl();  // concrete impl
+    return this.dataStoreService;
+}
+// lines 112–120: calling getDataStoreSummary
+DataStoreStatusListElem dataStoreStatus = null;
+try {
+    dataStoreStatus = dataStoreService.getDataStoreSummary(
+                          dataStoreInfo.getNode_id(),       // RPS server node id
+                          dataStoreInfo.getDatastore_name() // datastore GUID
+    );
+} catch (Exception e) {
+    // swallowed — dataStoreStatus stays null if RPS is unreachable
+}
+dataStoreInfo.setDataStoreStatus(dataStoreStatus);
+// lines 122–124: THE FIX
+if (dataStoreStatus == null || dataStoreStatus.getDataStoreSetting() == null) {
+    continue;
+}
+dataStoreInfo.getNode_id() and dataStoreInfo.getDatastore_name() come from the earlier call dataStoreService.getDataStoreByGuid(mspReplication.getHostId(), dataStoreSettings.getDataStoreName()) (lines 104–105), which fetches the datastore config row from the local DB. Those two fields identify which RPS server and which specific datastore to query.
+
+STEP 2 — RPSDataStoreServiceImpl.getDataStoreSummary() delegates to DataStoreManager
+File: 
+udp_master: ARCserve/Central/Server/EdgeAppBaseServiceImpl/src/com/ca/arcserve/edge/app/rps/webservice/datastore/RPSDataStoreServiceImpl.javaARCserve/Central/Server/EdgeAppBaseServiceImpl/src/com/ca/arcserve/edge/app/rps/webservice/datastore/RPSDataStoreServiceImpl.java
+
+
+
+
+// lines 392–395
+@Override
+public DataStoreStatusListElem getDataStoreSummary(int nodeId, String guid)
+        throws EdgeServiceFault {
+    return DataStoreManager.getDataStoreManager().getDataStoreSummary(nodeId, guid);
+}
+DataStoreManager.getDataStoreManager() returns a singleton of DataStoreManagerImpl.
+
+STEP 3 — DataStoreManagerImpl.getDataStoreSummary() opens a SOAP connection to the remote RPS server and calls webService.getDataStoreStatus(guid)
+File: 
+udp_master: ARCserve/Central/Server/EdgeAppBaseServiceImpl/src/com/ca/arcserve/edge/app/rps/webservice/setting/datastore/DataStoreManagerImpl.javaARCserve/Central/Server/EdgeAppBaseServiceImpl/src/com/ca/arcserve/edge/app/rps/webservice/setting/datastore/DataStoreManagerImpl.java
+
+
+
+
+// lines 183–230
+@Override
+public DataStoreStatusListElem getDataStoreSummary(int nodeId, String guid)
+        throws EdgeServiceFault {
+    List<EdgeRpsNode> hosts = new ArrayList<EdgeRpsNode>();
+    nodeDao.as_edge_rps_node_list(nodeId, hosts);   // look up the RPS node record
+    if (hosts.isEmpty())
+        return null;                                 // ← one source of dataStoreStatus == null
+    EdgeRpsNode host = hosts.get(0);
+    IRPSService4CPM webService;
+    RPSConnection conn = null;
+    try {
+        conn = DataStoreWebUtil.getWebservice(nodeId); // open SOAP connection to RPS
+        webService = conn.getService();
+        DataStoreStatusListElem[] result = webService.getDataStoreStatus(guid);
+        return result[0];                             // ← the DataStoreStatusListElem returned
+    } catch (SOAPFaultException e) {
+        // ... wraps and re-throws as EdgeServiceFault
+        throw new EdgeServiceFault(errorMessage, faultBean);
+    } catch (Exception e1) {
+        // ... connection failed → throw EdgeServiceFault
+        throw DataStoreWebUtil.generateException(
+            EdgeServiceErrorCode.POLICY_RPS_CANNOT_CONNECT, ...);
+    } finally {
+        if (conn != null) conn.close();
+    }
+}
+webService here is an instance of IRPSService4CPM — the SOAP web service interface exposed by the remote RPS server. The call crosses the network to the RPS server process.
+
+STEP 4 — On the RPS server: BaseRPSServiceImpl.getDataStoreStatus() handles the incoming SOAP request
+File: 
+udp_master: ARCserve/D2D/Server/RPSServiceImpl/src/com/ca/arcflash/rps/webservice/BaseRPSServiceImpl.javaARCserve/D2D/Server/RPSServiceImpl/src/com/ca/arcflash/rps/webservice/BaseRPSServiceImpl.java
+
+(RPSService4CPMImpl extends BaseRPSServiceImpl, so this method is the actual implementation)
+
+
+
+
+// lines 289–307
+@Override
+public DataStoreStatusListElem[] getDataStoreStatus(String storeUUID) {
+    checkSession();
+    logger.debug("BaseRPSServiceImpl.getDataStoreStatus() storeUUID is:" + storeUUID);
+    DataStoreStatusListElem[] dataStoreStatusListElem =
+        RPSDataStoreManager.getInstance().getDataStoreStatus(storeUUID);
+    if (dataStoreStatusListElem != null && dataStoreStatusListElem.length > 0) {
+        for (int i = 0; i < dataStoreStatusListElem.length; i++) {
+            if (dataStoreStatusListElem[i] != null
+                    && dataStoreStatusListElem[i].getDataStoreStatus() != null
+                    && dataStoreStatusListElem[i].getDataStoreSetting() != null)
+                logger.debug("... storeUUID:" + dataStoreStatusListElem[i]
+                        .getDataStoreSetting().getDatastore_name()
+                        + " Status:" + dataStoreStatusListElem[i]
+                        .getDataStoreStatus().getOverallStatus());
+        }
+    }
+    return dataStoreStatusListElem;   // ← sent back to DataStoreManagerImpl as result[0]
+}
+STEP 5 — RPSDataStoreManager.getDataStoreStatus() enriches the raw result with cached health data and returns it
+File: 
+udp_master: ARCserve/D2D/Server/RPSServiceImpl/src/com/ca/arcflash/rps/webservice/datastore/RPSDataStoreManager.javaARCserve/D2D/Server/RPSServiceImpl/src/com/ca/arcflash/rps/webservice/datastore/RPSDataStoreManager.java
+
+
+
+
+// lines 763–837
+public DataStoreStatusListElem[] getDataStoreStatus(String storeUUID) {
+    DataStoreStatusListElem[] dataStoreStatusListElem =
+        getDataStoreStatusInternal(storeUUID);  // ← goes to Step 6
+    if (dataStoreStatusListElem != null && dataStoreStatusListElem.length > 0) {
+        for (int i = 0; i < dataStoreStatusListElem.length; i++) {
+            DataStoreStatus status = dataStoreStatusListElem[i].getDataStoreStatus();
+            if (status != null) {
+                DataStoreSettingInfo dataStoreSettingInfo =
+                    dataStoreStatusListElem[i].getDataStoreSetting();
+                if (dataStoreSettingInfo != null) {
+                    // overlays cached overall status
+                    long overAllStatus = getCachedDataStoreStatus(
+                        dataStoreSettingInfo.getDatastore_name());
+                    if (overAllStatus != -1)
+                        status.setOverallStatus(overAllStatus);
+                    // overlays health status from monitor
+                    status.setOverallHealthStatus(...);
+                    ...
+                }
+            }
+        }
+    }
+    return dataStoreStatusListElem;
+}
+STEP 6 — RPSDataStoreManager.getDataStoreStatusInternal() calls the JNI boundary
+File: 
+udp_master: ARCserve/D2D/Server/RPSServiceImpl/src/com/ca/arcflash/rps/webservice/datastore/RPSDataStoreManager.javaARCserve/D2D/Server/RPSServiceImpl/src/com/ca/arcflash/rps/webservice/datastore/RPSDataStoreManager.java
+
+
+
+
+// lines 850–961
+public DataStoreStatusListElem[] getDataStoreStatusInternal(String storeUUID) {
+    DataStoreStatusListElem[] dataStoreStatusListElem = null;
+    try {
+        if (null == storeUUID || storeUUID.isEmpty()) {
+            // get ALL datastores
+            dataStoreStatusListElem = RPSCommonService.getInstance()
+                .getRPSNativeFacade().DataStoreGetStatusList();
+            ...
+        } else {
+            // get ONE specific datastore (our path, guid is passed)
+            dataStoreStatusListElem = new DataStoreStatusListElem[1];
+            dataStoreStatusListElem[0] = new DataStoreStatusListElem();
+            DataStoreStatusListElem statusElem = RPSCommonService.getInstance()
+                .getRPSNativeFacade()
+                .DataStoreGetInstanceStatus(storeUUID);  // ← JNI call (Step 7)
+            if (statusElem != null) {
+                // Post-process the config settings
+                RPSDataStoreUtil.processOutputDataStoreSettings(
+                    statusElem.getDataStoreSetting());
+                dataStoreStatusListElem[0].setDataStoreSetting(
+                    statusElem.getDataStoreSetting()); // ← DataStoreSetting populated here
+                dataStoreStatusListElem[0].setDataStoreStatus(
+                    statusElem.getDataStoreStatus());  // ← DataStoreStatus populated here
+            }
+            // if statusElem == null → DataStoreSetting stays null
+            // → getDataStoreSetting() returns null → line 122 guard triggers
+            return dataStoreStatusListElem;
+        }
+    } catch (Throwable e) {
+        logger.error("RPSDataStoreManager.getDataStoreStatus() got exception:"
+            + e.getMessage(), e);
+        throw RPSCommonUtil.processServerException(e);
+    }
+}
+This is the critical point: if DataStoreGetInstanceStatus(storeUUID) returns null (e.g., the datastore share is disabled, the config is deleted, or the DMS daemon is not ready), then DataStoreSetting is never set, and getDataStoreSetting() returns null all the way back to line 122.
+
+STEP 7 — JNI boundary: RPSNativeFacadeImpl.DataStoreGetInstanceStatus() → RPSWSJNI.DataStoreGetInstanceStatus() (Java native)
+File: 
+udp_master: ARCserve/D2D/Server/RPSServiceImpl/src/com/ca/arcflash/rps/jni/RPSNativeFacadeImpl.javaARCserve/D2D/Server/RPSServiceImpl/src/com/ca/arcflash/rps/jni/RPSNativeFacadeImpl.java
+
+
+
+
+// lines 298–304
+@Override
+public DataStoreStatusListElem DataStoreGetInstanceStatus(String storeName) {
+    DataStoreStatusListElem dataStoreStatus =
+        RPSWSJNI.DataStoreGetInstanceStatus(storeName);  // ← delegates to JNI class
+    return dataStoreStatus;
+}
+File: 
+udp_master: ARCserve/D2D/Server/RPSServiceImpl/src/com/ca/arcflash/rps/jni/RPSWSJNI.javaARCserve/D2D/Server/RPSServiceImpl/src/com/ca/arcflash/rps/jni/RPSWSJNI.java
+
+
+
+
+// lines 187–188
+public static native DataStoreStatusListElem DataStoreGetInstanceStatus(
+        String storeName);
+native = this is implemented in C++ (in NativeDSManager.cpp). The JVM calls into the native shared library (RPSNativeFacade.dll / .so).
+
+What the C++ side does (description only — no C++ code per your request):
+The C++ function Java_com_ca_arcflash_rps_jni_RPSWSJNI_DataStoreGetInstanceStatus (in NativeDSManager.cpp) calls the internal DMS (Datastore Management Service) function fnDataStoreGetCloudInstance / the native datastore engine to query the datastore identified by storeName (the GUID). It constructs a DATASTORE_INSTANCE_ITEM struct, fills in both the configuration attributes (name, encryption settings, compression, GDD settings → becomes DataStoreSetting) and the live status (running state, error code → becomes DataStoreStatus), marshals them into Java objects via JNI, and returns the populated DataStoreStatusListElem. If the datastore is not found, not mounted, or the DMS daemon is not ready, it returns null.
+
+Summary: Why getDataStoreSetting() can be null
+Where
+
+What happens
+
+Result at line 122
+
+STEP 3: nodeDao.as_edge_rps_node_list() empty
+
+getDataStoreSummary() returns null directly
+
+dataStoreStatus == null → continue
+
+STEP 3: SOAP connection fails
+
+Exception thrown, caught silently in Step 1
+
+dataStoreStatus == null → continue
+
+STEP 7: C++ returns null
+
+statusElem == null → setDataStoreSetting() never called
+
+getDataStoreSetting() == null → continue
+
+STEP 7: C++ returns elem but config missing
+
+statusElem.getDataStoreSetting() itself is null
+
+getDataStoreSetting() == null → continue
+
+Lines 122–124 are the correct place to guard because by that point, the entire call chain (Steps 2–7) has already completed and the result is final.
+
+If you want, I can:
+
+Trace how dataStoreInfo.getNode_id() and getDatastore_name() are originally populated (getDataStoreByGuid chain)
+
+Explain what RPSDataStoreUtil.processOutputDataStoreSettings() does to the DataStoreSetting before it reaches line 122
+
+
+bitbucket
+8 Sources

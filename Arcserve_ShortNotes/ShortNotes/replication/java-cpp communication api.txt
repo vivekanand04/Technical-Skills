@@ -1,0 +1,156 @@
+In Arcserve UDP, Java calls C++ through JNI (Java Native Interface). The call stays inside one process. There is no network hop, and the data is not serialized: the C++ code builds the Java result objects directly. SOAP is also used, but only between two Java services (the console and the RPS server). It never touches C++.
+
+I traced this in udp_master on UDP11.1 (commit e5769874), following the datastore-status path from the earlier questions. I didn't modify anything.
+
+1. Confirmed technologies
+Role
+
+Technology
+
+How it's used
+
+How Java calls C++
+
+JNI
+
+RPSWSJNI.java declares public static native methods. C++ implements them as JNIEXPORT … Java_com_ca_arcflash_rps_jni_RPSWSJNI_* functions, declared in the generated header com.ca.arcflash.rps.jni.RPSWSJNI.h (marked "machine generated").
+
+Native library
+
+C++ shared library RPSNativeFacade
+
+CMakeLists.txt builds it with add_library(RPSNativeFacade SHARED). It contains NativeDSManager.cpp, RPSNativeFacade.cpp and the common JNI helpers.
+
+C++ to the storage engine
+
+Win32 LoadLibrary / GetProcAddress
+
+_Init_DataStoreFunctions() loads DataStoreManager and looks up functions such as DataStoreGetInstanceStatus. This is C++ calling C++.
+
+Data conversion
+
+JNI object-building calls (FindClass, NewObject, GetFieldID, SetObjectField, SetLongField)
+
+C++ copies its native structs field by field into real Java objects, such as DataStoreStatusListElem and DataStoreSettingInfo. Nothing is serialized.
+
+Error reporting
+
+JNI callback (GetStaticMethodID + CallStaticVoidMethod)
+
+The C++ helper ThrowWSJNIException calls the private Java method RPSWSJNI.throwWSJNIException, which throws a ServiceException carrying the native error code.
+
+Java-side layers
+
+Facade pattern, plus a Java dynamic proxy for shared calls
+
+RPSNativeFacadeImpl wraps RPSWSJNI. CommonJNIProxy uses java.lang.reflect.Proxy to send shared methods to either RPSWSJNI or WSJNI. The datastore-status call calls RPSWSJNI directly, without the proxy.
+
+Console to RPS (Java to Java only)
+
+SOAP web service (jakarta.xml.ws)
+
+RPSService4CPMImpl is the service endpoint (RPSService4CPMImplHttpSoap11Endpoint, at /services/RPSService4CPMImpl). The models carry JAXB annotations (@XmlRootElement on DataStoreSettingInfo), so data travels as XML.
+
+Where each kind of mechanism applies:
+
+Invocation API: JNI native methods.
+
+Communication mechanism: a direct, in-process call from the JVM into a loaded native library.
+
+Transport protocol: none for Java to C++. SOAP (1.1, per the endpoint name) applies only from the console to the RPS server.
+
+Serialization format: none for Java to C++. XML via JAXB applies only on the SOAP leg.
+
+2. Files and snippets
+① Java sends the request
+
+Declared in 
+udp_master: ARCserve/D2D/Server/RPSServiceImpl/src/com/ca/arcflash/rps/jni/RPSWSJNI.java, line 187.
+
+Invoked from 
+udp_master: ARCserve/D2D/Server/RPSServiceImpl/src/com/ca/arcflash/rps/jni/RPSNativeFacadeImpl.java, DataStoreGetInstanceStatus(), lines 300–304.
+
+
+
+
+public DataStoreStatusListElem DataStoreGetInstanceStatus(String storeName) {
+    DataStoreStatusListElem dataStoreStatus = RPSWSJNI.DataStoreGetInstanceStatus(storeName);
+    return dataStoreStatus;
+}
+RPSWSJNI.DataStoreGetInstanceStatus is a static native method with no Java body. When it's called, the JVM jumps straight into the matching C++ function in the loaded library.
+
+② C++ receives the request
+
+udp_master: ARCserve/D2D/Native/JNI/RPSNativeFacade/NativeDSManager.cpp, line 2683.
+
+
+
+
+JNIEXPORT jobject JNICALL Java_com_ca_arcflash_rps_jni_RPSWSJNI_DataStoreGetInstanceStatus
+  (JNIEnv * env, jclass clz, jstring jstr)
+The function name follows the JNI naming rule, so the JVM finds it automatically. It converts the Java string to a native wide string (JStringToWString). It then checks that the storage engine is ready, and calls the DataStoreManager DLL functions it looked up earlier.
+
+③ C++ sends the response
+
+The same function in NativeDSManager.cpp does this too. Excerpt from lines 2745–2769:
+
+
+
+
+env->SetObjectField (obj, fid_DataStoreSetting, obj_settings);
+...
+env->SetObjectField (obj, fid_DataStoreStatus, obj_status);
+...
+ThrowWSJNIException(env, clz, env->NewStringUTF("DataStore Manager Error"), (jint)lRet);
+...
+return obj;
+It builds a Java DataStoreStatusListElem, fills its two fields, and returns it as a jobject. That object becomes the Java method's return value. On failure it calls the error helper in 
+udp_master: ARCserve/D2D/Native/JNI/Common/CommonUtils.cpp (lines 73–77). That helper calls RPSWSJNI.throwWSJNIException, so Java receives a ServiceException. If the engine isn't ready, the function returns NULL before doing any of this.
+
+④ Java receives the response
+
+udp_master: ARCserve/D2D/Server/RPSServiceImpl/src/com/ca/arcflash/rps/webservice/datastore/RPSDataStoreManager.java, getDataStoreStatusInternal(), lines 909–919.
+
+
+
+
+DataStoreStatusListElem statusElem = RPSCommonService.getInstance().getRPSNativeFacade()
+   .DataStoreGetInstanceStatus(storeUUID);
+if(statusElem != null)
+{
+    RPSDataStoreUtil.processOutputDataStoreSettings(statusElem.getDataStoreSetting());
+    dataStoreStatusListElem[0].setDataStoreSetting(statusElem.getDataStoreSetting());
+This method starts the call (through the facade) and also handles the result. It null-checks the object, post-processes the settings (encrypting them and fixing the share name), and copies the settings and status into its own container. Any native exception is caught and converted into a server fault. The RPS SOAP service then returns that container to the console.
+
+3. End-to-end flow
+Console Java → RPS Java (SOAP): DataStoreManagerImpl opens an RPS connection and calls getDataStoreStatus(guid) on IRPSService4CPM. The request travels as SOAP/XML.
+
+RPS web service: BaseRPSServiceImpl.getDataStoreStatus() (inherited by RPSService4CPMImpl) calls RPSDataStoreManager.
+
+Facade: RPSCommonService holds one RPSNativeFacadeImpl. getDataStoreStatusInternal() calls DataStoreGetInstanceStatus() on it.
+
+JNI call: the facade calls the native method RPSWSJNI.DataStoreGetInstanceStatus, and the JVM runs the matching C++ function.
+
+C++ work: NativeDSManager.cpp calls DataStoreManager DLL functions through pointers it looked up with GetProcAddress.
+
+JNI response: C++ builds the Java objects directly and returns them, returns NULL, or reports an error through the Java callback.
+
+Back in RPS Java: RPSDataStoreManager null-checks the result, post-processes it, overlays the cached running state and health status, and returns it.
+
+RPS → Console (SOAP): the result goes back as XML. The console reads result[0], and MspPlanServiceImpl applies its null guard.
+
+4. Interview answer
+"In Arcserve UDP, the Java backend talks to the C++ backend through JNI. It's an in-process call, not a network call. On the RPS server, RPSWSJNI.java declares static native methods, and RPSNativeFacadeImpl wraps them so the rest of the Java code depends on an interface. Those methods are implemented in a C++ shared library called RPSNativeFacade, in files like NativeDSManager.cpp, using JNI-named functions from a generated header. Inside C++, the code loads the storage engine with LoadLibrary and GetProcAddress.
+
+Nothing is serialized between Java and C++. C++ uses JNI calls like NewObject and SetObjectField to build real Java objects, such as DataStoreStatusListElem with its settings and status, and returns them directly. For errors, C++ calls back into a static Java method that throws a ServiceException with the native error code. It can also just return null, for example when the storage engine isn't ready.
+
+The remote console never calls C++ directly. It calls the RPS server's SOAP web service, which carries JAXB-annotated objects as XML, and the RPS Java layer then makes the JNI call. So SOAP over XML is Java to Java, and JNI is Java to C++."
+
+What I couldn't confirm
+Where the native library is loaded. I didn't find a System.loadLibrary call in RPSWSJNI.java, RPSNativeFacadeImpl.java, RPSCommonService.java or CommonJNIProxy.java. The library must be loaded somewhere for JNI to work, but I couldn't confirm where or how.
+
+The HTTP transport for SOAP. HTTP comes from the endpoint name HttpSoap11Endpoint. I didn't trace the client connection code inside DataStoreWebUtil / RPSConnection.
+
+Scope. I traced only the RPS datastore path. Other JNI classes exist, such as the agent's WSJNI, and the console calls WSJNI.AFDecryptString in MspPlanServiceImpl, but I didn't analyze those.
+
+If you want, I can:
